@@ -9,7 +9,7 @@ def fetch_page(day: str, skip: int = 0, limit: int = 100) -> dict:
         "search": f"receivedate:[{day} TO {day}]",
         "limit": limit,
         "skip": skip,
-        "api_key": os.getenv("OPENFDA_API_KEY"),
+        "api_key": os.getenv("OPENFDA_API_KEY", "").strip(),
     }
     resp = requests.get(BASE_URL, params=params, timeout=30)
     resp.raise_for_status()
