@@ -6,7 +6,6 @@ BASE_URL = "https://api.fda.gov/drug/event.json"
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 EMPTY_RESPONSE = {"meta": {"results": {"total": 0}}, "results": []}
 
-
 def fetch_page(day: str, skip: int = 0, limit: int = 100, max_retries: int = 3) -> dict:
     params = {
         "search": f"receivedate:[{day} TO {day}]",
@@ -38,7 +37,6 @@ def fetch_page(day: str, skip: int = 0, limit: int = 100, max_retries: int = 3) 
         resp.raise_for_status()
         return resp.json()
 
-
 def fetch_day(day: str) -> list:
     all_results = []
     skip = 0
@@ -59,6 +57,20 @@ def fetch_day(day: str) -> list:
         skip += limit
     return all_results
 
+def flatten_report(record: dict) -> dict:
+    """Turn one nested openFDA report into a flat row."""
+    patient = record.get("patient", {})
+    return {
+        "safety_report_id": record.get("safetyreportid"),
+        "report_version": record.get("safetyreportversion"),
+        "receive_date": record.get("receivedate"),
+        "serious": record.get("serious"),
+        "country": record.get("occurcountry"),
+        "patient_sex": patient.get("patientsex"),
+        "patient_age": patient.get("patientonsetage"),
+        "num_drugs": len(patient.get("drug", [])),
+        "num_reactions": len(patient.get("reaction", [])),
+    }
 
 if __name__ == "__main__":
     results = fetch_day("20250101")
