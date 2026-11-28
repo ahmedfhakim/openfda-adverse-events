@@ -1,5 +1,5 @@
-import json, os, time, requests
-from datetime import datetime
+import argparse, json, logging, os, shutil, time, requests
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pyarrow as pa
@@ -10,8 +10,16 @@ load_dotenv()
 BASE_URL = "https://api.fda.gov/drug/event.json"
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 EMPTY_RESPONSE = {"meta": {"results": {"total": 0}}, "results": []}
+LANDING_DIR = Path("landing")
+LAKE_DIR = Path("lake/reports")
 
-# NEW: the exact columns and types every Parquet file will have
+# NEW: logging setup (timestamp, level, message)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+log = logging.getLogger("ingest")
+
 SCHEMA = pa.schema([
     ("safety_report_id", pa.string()),
     ("report_version", pa.int32()),
@@ -39,32 +47,34 @@ def fetch_page(day: str, skip: int = 0, limit: int = 100, max_retries: int = 3) 
         except (requests.ConnectionError, requests.Timeout):
             if attempt == max_retries:
                 raise
-            print(f"Network error, retrying in {2 ** attempt}s (attempt {attempt})")
+            log.warning("Network error, retrying in %ss (attempt %s)", 2 ** attempt, attempt)
             time.sleep(2 ** attempt)
             continue
 
-        # openFDA returns 404 when a day has no reports: treat as empty, not an error
         if resp.status_code == 404:
             return EMPTY_RESPONSE
 
-        # temporary problems (rate limit, server errors): wait and retry
         if resp.status_code in RETRYABLE_STATUSES and attempt < max_retries:
-            print(f"Got {resp.status_code}, retrying in {2 ** attempt}s (attempt {attempt})")
+            log.warning("Got %s, retrying in %ss (attempt %s)", resp.status_code, 2 ** attempt, attempt)
             time.sleep(2 ** attempt)
             continue
 
-        # permanent problems (403 bad key, 400 bad query): fail immediately
         resp.raise_for_status()
         return resp.json()
 
 
 def fetch_day(day: str) -> list:
+    # CHANGED: clear this day's old raw files first, so reruns never leave stale pages
+    LANDING_DIR.mkdir(exist_ok=True)
+    for old_file in LANDING_DIR.glob(f"{day}_page*.json"):
+        old_file.unlink()
+
     all_results = []
     skip = 0
     limit = 1000
     while True:
         data = fetch_page(day, skip=skip, limit=limit)
-        with open(f"landing/{day}_page{skip // limit}.json", "w") as f:
+        with open(LANDING_DIR / f"{day}_page{skip // limit}.json", "w") as f:
             json.dump(data, f)
         all_results.extend(data["results"])
         total = data["meta"]["results"]["total"]
@@ -74,7 +84,6 @@ def fetch_day(day: str) -> list:
     return all_results
 
 
-# NEW: safe converters that return None instead of crashing on bad values
 def to_int(value):
     try:
         return int(float(value))
@@ -89,7 +98,6 @@ def to_date(value):
         return None
 
 
-# CHANGED: now returns real types, and keeps the age unit
 def flatten_report(record: dict) -> dict:
     """Turn one nested openFDA report into a flat, typed row."""
     patient = record.get("patient", {})
@@ -107,24 +115,51 @@ def flatten_report(record: dict) -> dict:
     }
 
 
-# NEW: write one day's rows to a Hive-style partition folder
 def write_parquet(rows: list, day: str) -> Path:
     partition = f"receive_date={day[:4]}-{day[4:6]}-{day[6:]}"
-    out_dir = Path("lake/reports") / partition
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = LAKE_DIR / partition
+    # CHANGED: delete-then-write, so a rerun replaces the partition exactly
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
     out_path = out_dir / "data.parquet"
 
     table = pa.Table.from_pylist(rows, schema=SCHEMA)
-    # the date lives in the folder name, so drop it from the file (Spark/Hive convention)
     table = table.drop_columns(["receive_date"])
     pq.write_table(table, out_path)
     return out_path
 
 
-# CHANGED: fetch, flatten, write
-if __name__ == "__main__":
-    day = "20250101"
-    raw = fetch_day(day)
+# NEW: yields each date from start to end, inclusive
+def date_range(start: date, end: date):
+    current = start
+    while current <= end:
+        yield current
+        current += timedelta(days=1)
+
+
+# NEW: one full day of the pipeline: fetch, flatten, write
+def run_day(day: date) -> int:
+    day_str = day.strftime("%Y%m%d")
+    raw = fetch_day(day_str)
     rows = [flatten_report(r) for r in raw]
-    path = write_parquet(rows, day)
-    print(f"Wrote {len(rows)} rows to {path}")
+    path = write_parquet(rows, day_str)
+    log.info("%s: wrote %s rows to %s", day.isoformat(), len(rows), path)
+    return len(rows)
+
+
+# NEW: command-line arguments
+def parse_args():
+    parser = argparse.ArgumentParser(description="Ingest openFDA drug adverse events into a Parquet lake.")
+    parser.add_argument("--start", required=True, type=date.fromisoformat, help="First day, YYYY-MM-DD")
+    parser.add_argument("--end", type=date.fromisoformat, help="Last day, YYYY-MM-DD (defaults to --start)")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    end = args.end or args.start
+    total = 0
+    for day in date_range(args.start, end):
+        total += run_day(day)
+    log.info("Done: %s rows across %s to %s", total, args.start, end)
