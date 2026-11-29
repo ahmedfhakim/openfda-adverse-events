@@ -1,4 +1,8 @@
-from ingest import flatten_report
+from datetime import date
+
+import pytest
+
+from ingest import DataQualityError, check_quality, flatten_report
 
 
 def test_flatten_full_record():
@@ -29,3 +33,32 @@ def test_flatten_missing_fields():
     assert row["patient_age"] is None
     assert row["num_drugs"] == 0
     assert row["num_reactions"] == 0
+
+
+# --- Data quality checks ---
+
+GOOD_ROW = {
+    "safety_report_id": "1",
+    "report_version": 1,
+    "receive_date": date(2025, 1, 1),
+    "serious": True,
+}
+
+
+def test_quality_passes_on_good_rows():
+    check_quality([GOOD_ROW, {**GOOD_ROW, "safety_report_id": "2"}], date(2025, 1, 1))
+
+
+def test_quality_fails_on_empty_day():
+    with pytest.raises(DataQualityError, match="0 rows"):
+        check_quality([], date(2025, 1, 1))
+
+
+def test_quality_fails_on_duplicates():
+    with pytest.raises(DataQualityError, match="duplicate"):
+        check_quality([GOOD_ROW, GOOD_ROW], date(2025, 1, 1))
+
+
+def test_quality_fails_on_wrong_day():
+    with pytest.raises(DataQualityError, match="receive_date"):
+        check_quality([GOOD_ROW], date(2025, 1, 2))

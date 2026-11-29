@@ -13,7 +13,6 @@ EMPTY_RESPONSE = {"meta": {"results": {"total": 0}}, "results": []}
 LANDING_DIR = Path("landing")
 LAKE_DIR = Path("lake/reports")
 
-# NEW: logging setup (timestamp, level, message)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
@@ -64,7 +63,6 @@ def fetch_page(day: str, skip: int = 0, limit: int = 100, max_retries: int = 3) 
 
 
 def fetch_day(day: str) -> list:
-    # CHANGED: clear this day's old raw files first, so reruns never leave stale pages
     LANDING_DIR.mkdir(exist_ok=True)
     for old_file in LANDING_DIR.glob(f"{day}_page*.json"):
         old_file.unlink()
@@ -118,7 +116,6 @@ def flatten_report(record: dict) -> dict:
 def write_parquet(rows: list, day: str) -> Path:
     partition = f"receive_date={day[:4]}-{day[4:6]}-{day[6:]}"
     out_dir = LAKE_DIR / partition
-    # CHANGED: delete-then-write, so a rerun replaces the partition exactly
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)
@@ -130,7 +127,46 @@ def write_parquet(rows: list, day: str) -> Path:
     return out_path
 
 
-# NEW: yields each date from start to end, inclusive
+# NEW: data quality checks that stop the run BEFORE anything is written
+class DataQualityError(Exception):
+    pass
+
+
+def check_quality(rows: list, day: date) -> None:
+    def fail(message):
+        raise DataQualityError(f"{day.isoformat()}: {message}")
+
+    if not rows:
+        fail("0 rows returned (the source may not have published this day yet)")
+
+    ids = [r["safety_report_id"] for r in rows]
+    if any(i is None for i in ids):
+        fail("found rows with a null safety_report_id")
+
+    keys = [(r["safety_report_id"], r["report_version"]) for r in rows]
+    duplicates = len(keys) - len(set(keys))
+    if duplicates:
+        fail(f"{duplicates} duplicate (report id, version) rows")
+
+    wrong_day = sum(r["receive_date"] != day for r in rows)
+    if wrong_day:
+        fail(f"{wrong_day} rows have a receive_date other than {day}")
+
+    null_serious_rate = sum(r["serious"] is None for r in rows) / len(rows)
+    if null_serious_rate > 0.05:
+        fail(f"'serious' is null in {null_serious_rate:.1%} of rows (limit 5%)")
+
+
+# NEW: high-water mark = the latest partition that actually contains rows
+def latest_loaded_day():
+    days = []
+    for partition in LAKE_DIR.glob("receive_date=*"):
+        data_file = partition / "data.parquet"
+        if data_file.exists() and pq.ParquetFile(data_file).metadata.num_rows > 0:
+            days.append(date.fromisoformat(partition.name.split("=", 1)[1]))
+    return max(days, default=None)
+
+
 def date_range(start: date, end: date):
     current = start
     while current <= end:
@@ -138,28 +174,49 @@ def date_range(start: date, end: date):
         current += timedelta(days=1)
 
 
-# NEW: one full day of the pipeline: fetch, flatten, write
+# CHANGED: check quality between flatten and write
 def run_day(day: date) -> int:
     day_str = day.strftime("%Y%m%d")
     raw = fetch_day(day_str)
     rows = [flatten_report(r) for r in raw]
+    check_quality(rows, day)
     path = write_parquet(rows, day_str)
     log.info("%s: wrote %s rows to %s", day.isoformat(), len(rows), path)
     return len(rows)
 
 
-# NEW: command-line arguments
+# CHANGED: either --start, or --incremental to pick up where the lake left off
 def parse_args():
     parser = argparse.ArgumentParser(description="Ingest openFDA drug adverse events into a Parquet lake.")
-    parser.add_argument("--start", required=True, type=date.fromisoformat, help="First day, YYYY-MM-DD")
-    parser.add_argument("--end", type=date.fromisoformat, help="Last day, YYYY-MM-DD (defaults to --start)")
-    return parser.parse_args()
+    parser.add_argument("--start", type=date.fromisoformat, help="First day, YYYY-MM-DD")
+    parser.add_argument("--end", type=date.fromisoformat, help="Last day, YYYY-MM-DD (defaults to the first day)")
+    parser.add_argument("--incremental", action="store_true",
+                        help="Start the day after the latest loaded partition")
+    args = parser.parse_args()
+    if args.incremental == bool(args.start):
+        parser.error("use exactly one of --start or --incremental")
+    return args
 
 
 if __name__ == "__main__":
     args = parse_args()
-    end = args.end or args.start
+
+    if args.incremental:
+        latest = latest_loaded_day()
+        if latest is None:
+            log.error("No loaded partitions found; run once with --start first")
+            raise SystemExit(1)
+        start = latest + timedelta(days=1)
+        log.info("High-water mark: %s, starting from %s", latest, start)
+    else:
+        start = args.start
+    end = args.end or start
+
+    if start > end:
+        log.info("Up to date: nothing to load through %s", end)
+        raise SystemExit(0)
+
     total = 0
-    for day in date_range(args.start, end):
+    for day in date_range(start, end):
         total += run_day(day)
-    log.info("Done: %s rows across %s to %s", total, args.start, end)
+    log.info("Done: %s rows across %s to %s", total, start, end)
