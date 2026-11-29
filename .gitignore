@@ -7,3 +7,5 @@ lake/
 *.parquet
 .vscode/
 compare/
+landing_jsonl/
+*.log
